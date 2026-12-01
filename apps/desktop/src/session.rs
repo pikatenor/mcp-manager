@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,6 +42,7 @@ pub struct AddServerRequest {
     /// Pre-registered OAuth client secret. `None`/blank keeps the stored one:
     /// the form never echoes it back, so blank means unchanged.
     pub oauth_client_secret: Option<String>,
+    pub oauth_callback_port: Option<NonZeroU16>,
 }
 
 /// Env values, bearer, and OAuth client id for one server, for edit-form
@@ -113,6 +115,7 @@ impl From<ImportedServer> for AddServerRequest {
             bearer: server.bearer,
             oauth_client_id: None,
             oauth_client_secret: None,
+            oauth_callback_port: None,
         }
     }
 }
@@ -388,6 +391,7 @@ impl Session {
             args: request.args,
             env_keys,
             remote_url: request.remote_url.filter(|u| !u.trim().is_empty()),
+            oauth_callback_port: request.oauth_callback_port,
             auto_start: request.auto_start,
             disabled: false,
             tool_permissions: HashMap::new(),
@@ -499,6 +503,7 @@ impl Session {
             updated.args = request.args;
             updated.env_keys = request.env.keys().cloned().collect();
             updated.remote_url = request.remote_url.filter(|u| !u.trim().is_empty());
+            updated.oauth_callback_port = request.oauth_callback_port;
             updated.auto_start = request.auto_start;
             registry.update(updated).await.map_err(|e| e.to_string())?;
             (state.config, was_running)
@@ -695,7 +700,7 @@ impl Session {
     }
 
     pub async fn oauth_connect(&self, id: &str) -> Result<(), String> {
-        let remote_url = {
+        let config = {
             let registry = self.registry.lock().await;
             let state = registry
                 .list()
@@ -706,13 +711,15 @@ impl Session {
             if state.config.server_type == ServerType::Local {
                 return Err("OAuth is only for remote servers".into());
             }
-            state
-                .config
-                .remote_url
-                .ok_or_else(|| "remote_url is required".to_string())?
+            state.config
         };
-        let flow = OAuthFlow::new(self.browser.clone(), self.secrets.clone());
-        flow.authorize(id, &remote_url)
+        let remote_url = config
+            .remote_url
+            .as_deref()
+            .ok_or_else(|| "remote_url is required".to_string())?;
+        let flow = OAuthFlow::new(self.browser.clone(), self.secrets.clone())
+            .with_callback_port(config.oauth_callback_port);
+        flow.authorize(id, remote_url)
             .await
             .map_err(|e| e.to_string())
     }

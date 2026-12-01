@@ -239,6 +239,11 @@ fn add_form(app: &App) -> iced::widget::Column<'_, Message> {
                 .secure(true)
                 .on_input(Message::OauthClientSecret),
         ));
+        form = form.push(field(
+            "OAuth callback port",
+            text_input("blank uses a random port", &app.oauth_callback_port)
+                .on_input(Message::OauthCallbackPort),
+        ));
     }
 
     form = form.push(
