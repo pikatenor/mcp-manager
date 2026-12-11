@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use iced::widget::{column, container, row, scrollable, space, text, text_editor};
@@ -112,13 +113,23 @@ pub(crate) struct FormInput<'a> {
     pub bearer: &'a str,
     pub oauth_client_id: &'a str,
     pub oauth_client_secret: &'a str,
+    pub oauth_callback_port: &'a str,
     pub auto_start: bool,
 }
 
 /// Build an `AddServerRequest` from the raw form fields.
-pub(crate) fn add_request_from_form(input: FormInput<'_>) -> AddServerRequest {
+pub(crate) fn add_request_from_form(input: FormInput<'_>) -> Result<AddServerRequest, String> {
     let local = input.server_type == FormServerType::Local;
-    AddServerRequest {
+    let port = input.oauth_callback_port.trim();
+    let oauth_callback_port = if local || port.is_empty() {
+        None
+    } else {
+        Some(
+            port.parse::<NonZeroU16>()
+                .map_err(|_| "OAuth callback port must be between 1 and 65535".to_string())?,
+        )
+    };
+    Ok(AddServerRequest {
         name: input.name.to_string(),
         server_type: input.server_type.into(),
         command: if local {
@@ -154,7 +165,8 @@ pub(crate) fn add_request_from_form(input: FormInput<'_>) -> AddServerRequest {
         } else {
             None
         },
-    }
+        oauth_callback_port,
+    })
 }
 
 pub(crate) fn apply_tool_toggle(
@@ -180,6 +192,7 @@ pub(crate) struct EditFormState {
     pub env_text: String,
     pub bearer: String,
     pub oauth_client_id: String,
+    pub oauth_callback_port: String,
     pub auto_start: bool,
 }
 
@@ -198,13 +211,14 @@ mod tests {
             bearer: "",
             oauth_client_id: "",
             oauth_client_secret: "",
+            oauth_callback_port: "",
             auto_start: true,
         }
     }
 
     #[test]
     fn add_request_from_form_local_omits_remote_fields() {
-        let request = add_request_from_form(input(FormServerType::Local));
+        let request = add_request_from_form(input(FormServerType::Local)).unwrap();
         assert_eq!(request.name, "everything");
         assert_eq!(request.server_type, ServerType::Local);
         assert_eq!(request.command.as_deref(), Some("npx"));
@@ -222,7 +236,7 @@ mod tests {
 
     #[test]
     fn add_request_from_form_remote_omits_local_fields_and_blanks_bearer() {
-        let request = add_request_from_form(input(FormServerType::RemoteStreamable));
+        let request = add_request_from_form(input(FormServerType::RemoteStreamable)).unwrap();
         assert_eq!(request.server_type, ServerType::RemoteStreamable);
         assert_eq!(request.command, None);
         assert!(request.args.is_empty());
@@ -238,13 +252,13 @@ mod tests {
         let mut remote_input = input(FormServerType::RemoteStreamable);
         remote_input.oauth_client_id = "cid-static";
         remote_input.oauth_client_secret = "sec-static";
-        let request = add_request_from_form(remote_input);
+        let request = add_request_from_form(remote_input).unwrap();
         assert_eq!(request.oauth_client_id.as_deref(), Some("cid-static"));
         assert_eq!(request.oauth_client_secret.as_deref(), Some("sec-static"));
 
         // Blank fields mean no client config: an empty id clears on update
         // and an empty secret keeps the stored one.
-        let request = add_request_from_form(input(FormServerType::RemoteStreamable));
+        let request = add_request_from_form(input(FormServerType::RemoteStreamable)).unwrap();
         assert_eq!(request.oauth_client_id, None);
         assert_eq!(request.oauth_client_secret, None);
 
@@ -252,9 +266,39 @@ mod tests {
         let mut local_input = input(FormServerType::Local);
         local_input.oauth_client_id = "cid-static";
         local_input.oauth_client_secret = "sec-static";
-        let request = add_request_from_form(local_input);
+        let request = add_request_from_form(local_input).unwrap();
         assert_eq!(request.oauth_client_id, None);
         assert_eq!(request.oauth_client_secret, None);
+    }
+
+    #[test]
+    fn add_request_from_form_parses_optional_remote_oauth_callback_port() {
+        let mut remote_input = input(FormServerType::RemoteStreamable);
+        remote_input.oauth_callback_port = " 45678 ";
+        let request = add_request_from_form(remote_input).unwrap();
+        assert_eq!(
+            request.oauth_callback_port.map(std::num::NonZeroU16::get),
+            Some(45678)
+        );
+
+        let mut remote_input = input(FormServerType::Remote);
+        remote_input.oauth_callback_port = " ";
+        let request = add_request_from_form(remote_input).unwrap();
+        assert_eq!(request.oauth_callback_port, None);
+
+        let mut local_input = input(FormServerType::Local);
+        local_input.oauth_callback_port = "45678";
+        let request = add_request_from_form(local_input).unwrap();
+        assert_eq!(request.oauth_callback_port, None);
+    }
+
+    #[test]
+    fn add_request_from_form_rejects_invalid_remote_oauth_callback_ports() {
+        for invalid in ["0", "65536", "-1", "abc"] {
+            let mut remote_input = input(FormServerType::Remote);
+            remote_input.oauth_callback_port = invalid;
+            assert!(add_request_from_form(remote_input).is_err(), "{invalid}");
+        }
     }
 
     fn tool_view(name: &str, public: bool) -> ServerToolView {
@@ -331,6 +375,7 @@ pub(crate) struct App {
     pub(crate) bearer: String,
     pub(crate) oauth_client_id: String,
     pub(crate) oauth_client_secret: String,
+    pub(crate) oauth_callback_port: String,
     pub(crate) auto_start: bool,
     pub(crate) error: Option<String>,
 }
@@ -373,6 +418,7 @@ pub enum Message {
     Bearer(String),
     OauthClientId(String),
     OauthClientSecret(String),
+    OauthCallbackPort(String),
     AutoStart(bool),
     AddServer,
     Start(String),
@@ -391,6 +437,7 @@ pub enum Message {
     },
     ToggleToolList(String),
     Oauth(String),
+    OauthDone(Result<(), String>),
     Snapshot(Result<Snapshot, String>),
     /// First snapshot after migrations and `begin_auto_start`; then auto-start connects.
     StartupListed(Result<Snapshot, String>),
@@ -514,6 +561,7 @@ impl App {
             bearer: String::new(),
             oauth_client_id: String::new(),
             oauth_client_secret: String::new(),
+            oauth_callback_port: String::new(),
             auto_start: true,
             error: None,
         };
@@ -641,11 +689,12 @@ impl App {
         self.bearer.clear();
         self.oauth_client_id.clear();
         self.oauth_client_secret.clear();
+        self.oauth_callback_port.clear();
         self.auto_start = true;
     }
 
-    fn form_input(&self) -> FormInput<'_> {
-        FormInput {
+    fn form_request(&mut self) -> Option<AddServerRequest> {
+        let request = add_request_from_form(FormInput {
             name: &self.server_name,
             server_type: self.server_type,
             command: &self.command,
@@ -655,7 +704,15 @@ impl App {
             bearer: &self.bearer,
             oauth_client_id: &self.oauth_client_id,
             oauth_client_secret: &self.oauth_client_secret,
+            oauth_callback_port: &self.oauth_callback_port,
             auto_start: self.auto_start,
+        });
+        match request {
+            Ok(request) => Some(request),
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
         }
     }
 
@@ -778,6 +835,10 @@ impl App {
                             env_text: lines.join("\n"),
                             bearer: values.bearer.unwrap_or_default(),
                             oauth_client_id: values.oauth_client_id.unwrap_or_default(),
+                            oauth_callback_port: config
+                                .oauth_callback_port
+                                .map(|port| port.to_string())
+                                .unwrap_or_default(),
                             auto_start: config.auto_start,
                         })
                     },
@@ -797,6 +858,7 @@ impl App {
                     // The stored secret is never read back into the form;
                     // blank means "keep the stored one" on save.
                     self.oauth_client_secret = String::new();
+                    self.oauth_callback_port = form.oauth_callback_port;
                     self.auto_start = form.auto_start;
                     self.editing_id = Some(form.id);
                     self.show_add_form = true;
@@ -915,14 +977,20 @@ impl App {
                 self.oauth_client_secret = value;
                 Task::none()
             }
+            Message::OauthCallbackPort(value) => {
+                self.oauth_callback_port = value;
+                Task::none()
+            }
             Message::AutoStart(value) => {
                 self.auto_start = value;
                 Task::none()
             }
             Message::AddServer => {
-                let session = self.session.clone();
                 self.notice = None;
-                let request = add_request_from_form(self.form_input());
+                let Some(request) = self.form_request() else {
+                    return Task::none();
+                };
+                let session = self.session.clone();
                 Task::perform(async move { session.add_server(request).await }, |result| {
                     match result {
                         Ok(_) => Message::SnapshotReadyClearForm,
@@ -934,9 +1002,11 @@ impl App {
                 let Some(id) = self.editing_id.clone() else {
                     return Task::none();
                 };
-                let session = self.session.clone();
                 self.notice = None;
-                let request = add_request_from_form(self.form_input());
+                let Some(request) = self.form_request() else {
+                    return Task::none();
+                };
+                let session = self.session.clone();
                 Task::perform(
                     async move { session.update_server(&id, request).await },
                     |result| match result {
@@ -1030,9 +1100,19 @@ impl App {
                 let session = self.session.clone();
                 Task::perform(
                     async move { session.oauth_connect(&id).await },
-                    Message::OpDone,
+                    Message::OauthDone,
                 )
             }
+            Message::OauthDone(result) => match result {
+                Ok(()) => {
+                    self.error = None;
+                    self.refresh()
+                }
+                Err(error) => {
+                    self.error = Some(error);
+                    Task::none()
+                }
+            },
             Message::StartupListed(result) => {
                 self.apply_snapshot(result);
                 let session = self.session.clone();

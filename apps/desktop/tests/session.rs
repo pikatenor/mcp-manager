@@ -105,6 +105,7 @@ fn local_add(name: &str) -> AddServerRequest {
         bearer: None,
         oauth_client_id: None,
         oauth_client_secret: None,
+        oauth_callback_port: None,
     }
 }
 
@@ -120,6 +121,7 @@ fn remote_add(name: &str) -> AddServerRequest {
         bearer: None,
         oauth_client_id: None,
         oauth_client_secret: None,
+        oauth_callback_port: None,
     }
 }
 
@@ -505,6 +507,27 @@ async fn oauth_connect_rejects_local_servers() {
         .unwrap();
     let err = fx.session.oauth_connect(&config.id).await.unwrap_err();
     assert!(err.contains("OAuth"));
+}
+
+#[tokio::test]
+async fn oauth_connect_uses_saved_callback_port_and_reports_conflict() {
+    let fx = session(vec![]);
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let mut request = remote_add("remote");
+    request.remote_url = Some(format!("http://127.0.0.1:{port}/mcp"));
+    request.oauth_callback_port = std::num::NonZeroU16::new(port);
+    let config = fx.session.add_server(request).await.unwrap();
+
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fx.session.oauth_connect(&config.id),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(error.contains("OAuth callback"), "{error}");
+    assert!(error.contains(&format!("127.0.0.1:{port}")), "{error}");
 }
 
 #[tokio::test]

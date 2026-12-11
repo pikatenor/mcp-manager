@@ -1,3 +1,5 @@
+use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -140,6 +142,7 @@ pub(crate) fn pre_registered_client(
 pub struct OAuthFlow {
     browser: Arc<dyn BrowserOpener>,
     secrets: Arc<dyn SecretStore>,
+    callback_port: Option<NonZeroU16>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -152,7 +155,16 @@ enum CallbackWait {
 
 impl OAuthFlow {
     pub fn new(browser: Arc<dyn BrowserOpener>, secrets: Arc<dyn SecretStore>) -> Self {
-        Self { browser, secrets }
+        Self {
+            browser,
+            secrets,
+            callback_port: None,
+        }
+    }
+
+    pub fn with_callback_port(mut self, callback_port: Option<NonZeroU16>) -> Self {
+        self.callback_port = callback_port;
+        self
     }
 
     pub async fn authorize(&self, server_id: &str, mcp_url: &str) -> Result<(), OAuthError> {
@@ -162,13 +174,17 @@ impl OAuthFlow {
         // whole flow (authorize redirect, code exchange) runs as that client.
         let pre_registered = pre_registered_client(self.secrets.as_ref(), server_id)
             .map_err(|err| OAuthError::Failed(err.to_string()))?;
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|err| OAuthError::Failed(err.to_string()))?;
+        let port = self.callback_port.map_or(0, NonZeroU16::get);
+        let bind_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let listener = TcpListener::bind(bind_addr).await.map_err(|err| {
+            OAuthError::Failed(format!(
+                "could not bind OAuth callback on {bind_addr}: {err}"
+            ))
+        })?;
         let addr = listener
             .local_addr()
             .map_err(|err| OAuthError::Failed(err.to_string()))?;
-        let redirect_uri = format!("http://127.0.0.1:{}/oauth/callback", addr.port());
+        let redirect_uri = format!("http://{addr}/oauth/callback");
 
         // Capture the whole redirect URL: rmcp validates the CSRF state and
         // the optional RFC 9207 `iss` parameter from it. The raw query pairs
@@ -192,10 +208,6 @@ impl OAuthFlow {
                 }
             }),
         );
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
         let mut manager = AuthorizationManager::new(mcp_url.to_string())
             .await
             .map_err(auth_error)?;
@@ -220,11 +232,15 @@ impl OAuthFlow {
             .open_url(session.get_authorization_url())
             .map_err(|err| OAuthError::Failed(err.to_string()))?;
 
-        let callback = tokio::time::timeout(Duration::from_secs(180), rx)
-            .await
-            .map_err(|_| CallbackWait::Timeout)
-            .and_then(|result| result.map_err(|_| CallbackWait::Closed))
-            .map_err(|err| OAuthError::Failed(err.to_string()))?;
+        let callback = tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(180), rx) => result
+                .map_err(|_| CallbackWait::Timeout)
+                .and_then(|result| result.map_err(|_| CallbackWait::Closed))
+                .map_err(|err| OAuthError::Failed(err.to_string()))?,
+            _ = axum::serve(listener, app) => {
+                return Err(OAuthError::Failed("OAuth callback server stopped".into()));
+            }
+        };
         // Exchanges the code (PKCE + resource) and saves credentials through
         // the keychain-backed CredentialStore configured above.
         session

@@ -158,6 +158,11 @@ async fn authorize_stores_credentials_and_mirrors_bearer() {
     assert_eq!(exchange["grant_type"], "authorization_code");
     assert_eq!(exchange["code"], "auth-code");
     assert!(exchange.contains_key("code_verifier"));
+    let redirect = url::Url::parse(&exchange["redirect_uri"]).unwrap();
+    assert_eq!(redirect.scheme(), "http");
+    assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+    assert!(redirect.port().is_some_and(|port| port != 0));
+    assert_eq!(redirect.path(), "/oauth/callback");
 
     // rmcp's credential blob landed in the store with both tokens.
     let blob = secrets
@@ -181,6 +186,37 @@ async fn authorize_stores_credentials_and_mirrors_bearer() {
             .as_deref(),
         Some("at-123")
     );
+}
+
+#[tokio::test]
+async fn authorize_uses_configured_callback_port_and_releases_it_for_retries() {
+    let fake = spawn_fake_as_opts(true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let secrets = Arc::new(MemorySecretStore::new());
+    let flow = OAuthFlow::new(Arc::new(HeadlessBrowser), secrets)
+        .with_callback_port(std::num::NonZeroU16::new(port));
+    let mcp_url = format!("http://{}/mcp", fake.addr);
+    let redirect = format!("http://127.0.0.1:{port}/oauth/callback");
+
+    for _ in 0..2 {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            flow.authorize("srv-1", &mcp_url),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    let authorizations = fake.authorize_params.lock().unwrap();
+    let exchanges = fake.token_requests.lock().unwrap();
+    assert_eq!(authorizations.len(), 2);
+    assert_eq!(exchanges.len(), 2);
+    for (authorization, exchange) in authorizations.iter().zip(exchanges.iter()) {
+        assert_eq!(authorization["redirect_uri"], redirect);
+        assert_eq!(exchange["redirect_uri"], redirect);
+    }
 }
 
 #[tokio::test]
